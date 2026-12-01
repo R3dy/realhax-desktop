@@ -838,8 +838,10 @@ put "$GC" < "$TMP/gtk.css"
 # One conky instance draws both cards ("System" + "Lab Info") with Lua/Cairo in a
 # single 250px window, so they're laid out deterministically and never overlap.
 # "Open Lab Guide" is handled by conky's lua_mouse_hook and runs xdg-open on
-# $REALHAX_LAB_GUIDE_URL (default https://realhax.io), baked in at install time.
-LAB_GUIDE_URL=${REALHAX_LAB_GUIDE_URL:-https://realhax.io}
+# $REALHAX_LAB_GUIDE_URL, baked in at install time. The default is a stable redirect on the
+# app (app.realhax.io/guide -> wherever the guide currently lives), so the address on
+# installed machines never has to change.
+LAB_GUIDE_URL=${REALHAX_LAB_GUIDE_URL:-https://app.realhax.io/guide}
 LAB_GUIDE_URL=${LAB_GUIDE_URL//[$'\r\n']/}; LAB_GUIDE_URL=${LAB_GUIDE_URL//]==]/}
 { printf -- '-- realhax: "System" + "Lab Info" cards, drawn with Cairo by one conky instance.\n'
   printf 'LAB_GUIDE_URL = [==[%s]==]\n' "$LAB_GUIDE_URL"
