@@ -97,6 +97,10 @@ if (( RESTORE )); then
   : > "$MANIFEST"
   pkill -u "$USER" -f '^xprop -root -spy _NET_DESKTOP_GEOMETRY' 2>/dev/null || true   # resize watcher
   rm -f "$RH"/wall-*x*.png
+  if [[ -f $RH/gsettings.bak ]]; then
+    while read -r k v; do gsettings set org.gnome.desktop.interface "$k" "$v" 2>/dev/null || true; done < "$RH/gsettings.bak"
+    rm -f "$RH/gsettings.bak"
+  fi
   log "Done. Packages were left installed. Log out and back in."
   exit 0
 fi
@@ -467,6 +471,28 @@ put "$X/xsettings.xml" <<'EOF'
   </property>
 </channel>
 EOF
+
+# Dark everywhere, not just in apps that read XFCE's xsettings: Firefox, Electron
+# apps (VS Code, Chrome, Unity Hub), GTK4/libadwaita apps and sandboxed snap and
+# flatpak apps (which can't see ~/.themes) ask xdg-desktop-portal for
+# org.freedesktop.appearance color-scheme, or read org.gnome.desktop.interface.
+# xdg-desktop-portal >= 1.18 picks backends from <desktop>-portals.conf. With no
+# xfce file it falls back to "gnome;gtk", and the gnome backend doesn't run under
+# XFCE, so apps got no Settings interface at all and defaulted to light. Use
+# the gtk backend, which serves Settings from those gsettings keys.
+# realhax-session-init sets the keys (color-scheme prefer-dark, gtk-theme,
+# icon-theme) at each login; their old values are saved once for --restore.
+put "$C/xdg-desktop-portal/xfce-portals.conf" <<'EOF'
+[preferred]
+default=gtk
+org.freedesktop.impl.portal.Secret=gnome-keyring
+EOF
+GS_BAK="$RH/gsettings.bak"
+if [[ ! -f $GS_BAK ]] && command -v gsettings >/dev/null; then
+  for k in color-scheme gtk-theme icon-theme; do
+    v=$(gsettings get org.gnome.desktop.interface "$k" 2>/dev/null) && echo "$k $v"
+  done > "$GS_BAK"
+fi
 
 put "$X/xfwm4.xml" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1082,6 +1108,10 @@ put "$HOME/.local/bin/realhax-session-init" <<'EOF'
 L="$HOME/.local/bin/realhax-layout"
 pkill -u "$(id -u)" -f '^xprop -root -spy _NET_DESKTOP_GEOMETRY' 2>/dev/null   # one watcher per session
 "$L"
+# dark for apps that ask the portal / GNOME settings instead of XFCE (see install.sh section 7)
+gsettings set org.gnome.desktop.interface color-scheme prefer-dark 2>/dev/null
+gsettings set org.gnome.desktop.interface gtk-theme RealHax-Dark 2>/dev/null
+gsettings set org.gnome.desktop.interface icon-theme RealHax 2>/dev/null
 # Remote desktops (ThinLinc, TigerVNC): their macOS clients send Option as AltGr
 # (ISO_Level3_Shift, Mod5), so Option+Tab never reaches xfwm4's Alt+Tab. On a US
 # layout AltGr types nothing extra, so there it is made a second Alt. (Binding
@@ -1466,7 +1496,7 @@ EOF
   FX_PREFS=(
     'browser.startup.homepage' "\"$HOME_URL\""
     'browser.startup.page' 1                                   # start with the home page
-    'extensions.activeThemeID' '"firefox-compact-dark@mozilla.org"'
+    'ui.systemUsesDarkTheme' 1                                 # dark even if the portal isn't there
     'layout.css.prefers-color-scheme.content-override' 0       # websites: dark
     'browser.theme.content-theme' 0
     'browser.theme.toolbar-theme' 0
@@ -1541,6 +1571,7 @@ fi
 if [[ "${XDG_CURRENT_DESKTOP:-}" == *XFCE* ]] && x_ok; then
   log "Reloading XFCE components"
   (xfsettingsd --replace >/dev/null 2>&1 &)
+  systemctl --user try-restart xdg-desktop-portal.service >/dev/null 2>&1 || true   # re-read xfce-portals.conf
   (xfwm4 --replace >/dev/null 2>&1 &)
   xfce4-panel -r >/dev/null 2>&1 || true
   pkill -u "$USER" -x plank 2>/dev/null || true   # old dock from v1; the dock is panel-2 now
