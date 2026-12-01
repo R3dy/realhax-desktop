@@ -29,7 +29,7 @@
 # =============================================================================
 set -euo pipefail
 
-RH_VERSION="1.0.1"
+RH_VERSION="1.1.0"
 ORCHIS_TAG="2025-04-25"
 ORCHIS_SHA256="d479653415e271fe9f3324f1f4f51cf28b1134164667142c6c6a6db41cf4da9b"
 NERDFONT_VER="v3.4.0"
@@ -43,7 +43,7 @@ WALLPAPER_SHA256="ea2a165b9b5e00b0a4513c1f04e46d83636037421349c799a73da9b2c61f3e
 # palette
 RED="#ff2340"; BG="#0b0c10"; FG="#d6d9df"; BLUE="#1f4fa8"
 
-SKIP_PKGS=0; NO_APPS=0; KEEP_SESSION=0; RESTORE=0; NO_WALL_TEXT=0; LAB_PERSONA=0
+SKIP_PKGS=0; NO_APPS=0; KEEP_SESSION=0; RESTORE=0; NO_WALL_TEXT=0; LAB_PERSONA=0; NO_FIREFOX=0
 for a in "$@"; do
   case "$a" in
     --skip-packages) SKIP_PKGS=1 ;;
@@ -52,6 +52,7 @@ for a in "$@"; do
     --no-wallpaper-text) NO_WALL_TEXT=1 ;;
     --restore) RESTORE=1 ;;
     --lab-persona) LAB_PERSONA=1 ;;
+    --no-firefox) NO_FIREFOX=1 ;;
     -h|--help) printf '%s\n' "realhax-desktop $RH_VERSION" "" \
         "Usage: bash install.sh [options]" \
         "  --skip-packages   don't touch system packages (no sudo)" \
@@ -60,6 +61,7 @@ for a in "$@"; do
         "  --no-wallpaper-text  use the plain wallpaper (no overlaid slogans)" \
         "  --lab-persona     fastfetch card shows student@realhax / Host: Training VM" \
         "                    (cosmetic only; real user and hostname are unchanged)" \
+        "  --no-firefox      leave Firefox alone (not default browser, no dark mode / home page)" \
         "  --restore         undo: restore every file this script replaced"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
@@ -93,6 +95,8 @@ if (( RESTORE )); then
     fi
   done < <(sort -ru "$MANIFEST")
   : > "$MANIFEST"
+  pkill -u "$USER" -f '^xprop -root -spy _NET_DESKTOP_GEOMETRY' 2>/dev/null || true   # resize watcher
+  rm -f "$RH"/wall-*x*.png
   log "Done. Packages were left installed. Log out and back in."
   exit 0
 fi
@@ -129,17 +133,17 @@ pkgs_for() {
     apt-get) echo "xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-notifyd xfce4-appfinder
       thunar mousepad conky-all papirus-icon-theme fonts-inter fonts-dejavu-core alacritty fish
       librsvg2-bin sassc gtk2-engines-murrine curl git xz-utils x11-xserver-utils dconf-cli iproute2
-      libglib2.0-bin xdg-user-dirs network-manager-gnome tmux fzf" ;;
+      libglib2.0-bin xdg-user-dirs network-manager-gnome tmux fzf x11-utils" ;;
     dnf) echo "xfce4-session xfwm4 xfdesktop xfce4-panel xfce4-settings xfconf Thunar mousepad xfce4-appfinder
       xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-notifyd conky papirus-icon-theme
       rsms-inter-fonts dejavu-sans-mono-fonts alacritty fish librsvg2-tools sassc gtk-murrine-engine curl git xz
-      xrandr dconf iproute glib2 xdg-user-dirs network-manager-applet tmux fzf" ;;
+      xrandr xprop xdpyinfo dconf iproute glib2 xdg-user-dirs network-manager-applet tmux fzf" ;;
     pacman) echo "xfce4 xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-notifyd conky
       papirus-icon-theme inter-font ttf-dejavu alacritty fish librsvg sassc gtk-engine-murrine curl git xz
-      xorg-xrandr dconf iproute2 glib2 xdg-user-dirs network-manager-applet tmux fzf" ;;
+      xorg-xrandr xorg-xprop xorg-xdpyinfo dconf iproute2 glib2 xdg-user-dirs network-manager-applet tmux fzf" ;;
     zypper) echo "patterns-xfce-xfce xfce4-whiskermenu-plugin xfce4-pulseaudio-plugin xfce4-notifyd conky
       papirus-icon-theme google-inter-fonts dejavu-fonts alacritty fish rsvg-convert sassc gtk2-engine-murrine
-      curl git xz xrandr dconf iproute2 glib2-tools xdg-user-dirs NetworkManager-applet tmux fzf" ;;
+      curl git xz xrandr xprop xdpyinfo dconf iproute2 glib2-tools xdg-user-dirs NetworkManager-applet tmux fzf" ;;
   esac
 }
 app_pkgs_for() {
@@ -349,35 +353,92 @@ else
 fi
 install -Dm644 "$TMP/wall.png" "$RH/wallpaper-raw.png"
 
-# Overlay the mockup's slogans at install time: a tiny SVG (raw image + text) is
-# rendered by rsvg-convert to 2560x1440 so the text stays crisp when zoomed. This
-# keeps one pinned binary asset in the repo and the text editable here; output
-# only depends on the pinned image and the pinned JetBrains Mono (section 2).
-# Text sits left of the conky cards (right ~270px of the screen) down to 1366px.
-if (( ! NO_WALL_TEXT )) && command -v rsvg-convert >/dev/null; then
-  cat > "$TMP/wall.svg" <<EOF
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="2560" height="1440" viewBox="0 0 2560 1440">
-  <image x="0" y="0" width="2560" height="1440" preserveAspectRatio="xMidYMid slice" xlink:href="wall.png" href="wall.png"/>
+# The mockup's slogans are overlaid by ~/.local/bin/realhax-layout, which renders
+# the wallpaper (raw image + text, via a tiny SVG and rsvg-convert) at each
+# monitor's exact size. The text is anchored to the screen edges in pixels
+# instead of being scaled with a fixed 2560x1440 image, so it keeps clear of the
+# desktop icons, the conky cards and the dock at any resolution or aspect ratio.
+# realhax-session-init (section 11) runs it at login and on every screen resize.
+LAYOUT="$HOME/.local/bin/realhax-layout"
+cat > "$TMP/layout" <<'EOF'
+#!/usr/bin/env bash
+# realhax-layout: fit the realhax desktop to the current screen size.
+#   realhax-layout                    wallpaper rendered for each monitor's size
+#   realhax-layout --conky            ...and move the conky cards back to the corner
+#   realhax-layout --render W H OUT   only render the wallpaper at WxH to OUT
+# Renders are cached as wall-WxH.png next to wallpaper-raw.png (newest 8 kept).
+RH="__RH__"; RED="__RED__"; NO_TEXT=__NO_TEXT__
+RAW="$RH/wallpaper-raw.png"
+
+render() { # render W H OUT
+  local w=$1 h=$2 out=$3 t x y svg="$RH/.wall-$$.svg"
+  if [[ $NO_TEXT == 1 ]] || ! command -v rsvg-convert >/dev/null; then cp -f "$RAW" "$out"; return; fi
+  # top left, 248px in: clear of two columns of desktop icons
+  t='<text x="248" y="208" opacity=".78">OFFENSIVE SECURITY TRAINING</text>
+    <rect x="248" y="230" width="58" height="1.5" fill="#8a909c" opacity=".7"/>'
+  # LABS / SKILLS / ...: left of the conky cards (right 266px), if it clears the left
+  # slogan; raised on short screens to stay above the ring (its top is at ~29% of h)
+  x=$((w - 672)); y=$(( h * 29 / 100 - 150 )); (( y > 186 )) && y=186
+  (( x > 700 && y >= 64 )) && t+="
+    <rect x=\"$x\" y=\"$y\" width=\"1.5\" height=\"124\" fill=\"#8a909c\" opacity=\".55\"/>
+    <g opacity=\".72\"><text x=\"$((x + 30))\" y=\"$((y + 19))\">LABS</text><text x=\"$((x + 30))\" y=\"$((y + 53))\">SKILLS</text>
+      <text x=\"$((x + 30))\" y=\"$((y + 87))\">PRACTICE</text><text x=\"$((x + 30))\" y=\"$((y + 121))\">PROGRESS</text></g>"
+  # REAL SKILLS. ...: bottom right, below the conky cards (they end at y~564), above the dock
+  x=$((w - 364)); y=$((h - 248))
+  (( y > 600 && x > 700 )) && t+="
+    <rect x=\"$x\" y=\"$y\" width=\"26\" height=\"3\" fill=\"$RED\"/>
+    <g fill=\"#e4e6eb\" opacity=\".88\"><text x=\"$x\" y=\"$((y + 34))\">REAL SKILLS.</text>
+      <text x=\"$x\" y=\"$((y + 62))\">REAL ENVIRONMENTS.</text><text x=\"$x\" y=\"$((y + 90))\">REAL OUTCOMES.</text></g>"
+  cat > "$svg" <<SVG
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="$w" height="$h" viewBox="0 0 $w $h">
+  <image x="0" y="0" width="$w" height="$h" preserveAspectRatio="xMidYMid slice" xlink:href="wallpaper-raw.png" href="wallpaper-raw.png"/>
   <g font-family="JetBrainsMono Nerd Font, JetBrains Mono, DejaVu Sans Mono, monospace" font-size="16" letter-spacing="4.4" fill="#c9cdd5">
-    <text x="248" y="208" opacity=".78">OFFENSIVE SECURITY TRAINING</text>
-    <rect x="248" y="230" width="58" height="1.5" fill="#8a909c" opacity=".7"/>
-    <rect x="1888" y="186" width="1.5" height="124" fill="#8a909c" opacity=".55"/>
-    <g opacity=".72"><text x="1918" y="205">LABS</text><text x="1918" y="239">SKILLS</text>
-      <text x="1918" y="273">PRACTICE</text><text x="1918" y="307">PROGRESS</text></g>
-    <rect x="2196" y="1192" width="26" height="3" fill="$RED"/>
-    <g fill="#e4e6eb" opacity=".88"><text x="2196" y="1226">REAL SKILLS.</text>
-      <text x="2196" y="1254">REAL ENVIRONMENTS.</text><text x="2196" y="1282">REAL OUTCOMES.</text></g>
+    $t
   </g>
 </svg>
-EOF
-  if (cd "$TMP" && rsvg-convert -w 2560 -h 1440 -o wall-text.png wall.svg) 2>/dev/null; then
-    install -Dm644 "$TMP/wall-text.png" "$WALL"
-  else
-    warn "rsvg-convert failed — using the plain wallpaper"; install -Dm644 "$TMP/wall.png" "$WALL"
-  fi
-else
-  install -Dm644 "$TMP/wall.png" "$WALL"
+SVG
+  if (cd "$RH" && rsvg-convert -w "$w" -h "$h" -o "$out.tmp" "$svg") 2>/dev/null; then mv -f "$out.tmp" "$out"
+  else cp -f "$RAW" "$out"; fi
+  rm -f "$svg" "$out.tmp"
+}
+
+if [[ ${1:-} == --render ]]; then render "$2" "$3" "$4"; exit; fi
+
+xset_() { xfconf-query -c xfce4-desktop -p "$1" -s "$3" 2>/dev/null || xfconf-query -c xfce4-desktop -p "$1" -n -t "$2" -s "$3"; }
+# "<name> <width> <height>" per monitor, primary first
+mons=$(xrandr --listmonitors 2>/dev/null | awk 'NR > 1 { split($3, a, /[\/x+]/); print ($2 ~ /\*/ ? 0 : 1), $NF, a[1], a[3] }' | sort -s -k1,1 | cut -d' ' -f2-)
+if [[ -n $mons ]]; then
+  first=1
+  while read -r m w h; do
+    wp="$RH/wall-${w}x${h}.png"
+    [[ -s $wp ]] || render "$w" "$h" "$wp"
+    touch "$wp"
+    if (( first )); then  # monitor names xfdesktop saved earlier (other machines/ports)
+      for p in $(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep '/last-image$'); do xfconf-query -c xfce4-desktop -p "$p" -s "$wp"; done
+      first=0
+    fi
+    for ws in 0 1 2 3; do
+      b=/backdrop/screen0/monitor$m/workspace$ws
+      xset_ $b/last-image string "$wp"; xset_ $b/image-style int 5; xset_ $b/color-style int 0
+    done
+  done <<< "$mons"
+  ls -t "$RH"/wall-*x*.png 2>/dev/null | tail -n +9 | while read -r f; do rm -f "$f"; done
 fi
+
+# conky computes its top_right position when it loads its config: SIGUSR1 makes
+# it reload in place. (Not a restart: conky 1.19 aborts on exit, which pops up
+# a crash-report dialog on Ubuntu.)
+[[ ${1:-} == --conky ]] && pkill -USR1 -u "$(id -u)" -x conky
+exit 0
+EOF
+sed -e "s|__RH__|$RH|; s|__RED__|$RED|; s|__NO_TEXT__|$NO_WALL_TEXT|" "$TMP/layout" \
+  | put "$LAYOUT"
+chmod +x "$LAYOUT"
+rm -f "$RH"/wall-*x*.png "$RH/wallpaper.svg"   # cached renders from an older run
+# a 2560x1440 render as a fallback for anything that wants one fixed file
+"$LAYOUT" --render 2560 1440 "$TMP/wall-text.png" || cp -f "$RH/wallpaper-raw.png" "$TMP/wall-text.png"
+[[ -s $TMP/wall-text.png ]] || cp -f "$RH/wallpaper-raw.png" "$TMP/wall-text.png"
+install -Dm644 "$TMP/wall-text.png" "$WALL"
 
 # --------------------------------------------------------------------------- 7. XFCE settings (xfconf XML)
 # Write channels directly so the result is identical on first login. Stop xfconfd
@@ -419,6 +480,8 @@ put "$X/xfwm4.xml" <<'EOF'
     <property name="show_dock_shadow" type="bool" value="false"/>
     <property name="show_frame_shadow" type="bool" value="true"/>
     <property name="workspace_count" type="int" value="1"/>
+    <!-- Alt+Tab also lists minimised windows (xfwm4 skips them by default) -->
+    <property name="cycle_minimized" type="bool" value="true"/>
   </property>
 </channel>
 EOF
@@ -463,7 +526,7 @@ put "$X/xfce4-panel.xml" <<'EOF'
         <value type="double" value="0.055"/><value type="double" value="0.92"/>
       </property>
       <property name="plugin-ids" type="array">
-        <value type="int" value="1"/><value type="int" value="2"/><value type="int" value="10"/>
+        <value type="int" value="1"/><value type="int" value="11"/><value type="int" value="2"/><value type="int" value="10"/>
         <value type="int" value="4"/><value type="int" value="5"/><value type="int" value="3"/>
         <value type="int" value="6"/><value type="int" value="7"/><value type="int" value="8"/>
         <value type="int" value="9"/>
@@ -480,8 +543,19 @@ put "$X/xfce4-panel.xml" <<'EOF'
       <property name="menu-opacity" type="int" value="96"/>
       <property name="view-mode" type="int" value="1"/>
     </property>
+    <property name="plugin-11" type="string" value="tasklist">
+      <property name="show-labels" type="bool" value="true"/>
+      <property name="flat-buttons" type="bool" value="true"/>
+      <property name="show-handle" type="bool" value="false"/>
+      <property name="grouping" type="uint" value="0"/>
+      <property name="middle-click" type="uint" value="1"/>
+      <property name="include-all-monitors" type="bool" value="true"/>
+      <property name="include-all-workspaces" type="bool" value="false"/>
+      <property name="window-scrolling" type="bool" value="false"/>
+      <property name="show-wireframes" type="bool" value="false"/>
+    </property>
     <property name="plugin-2" type="string" value="separator">
-      <property name="expand" type="bool" value="true"/>
+      <property name="expand" type="bool" value="false"/>
       <property name="style" type="uint" value="0"/>
     </property>
     <property name="plugin-3" type="string" value="systray">
@@ -604,21 +678,19 @@ done
 # --------------------------------------------------------------------------- 9. dock (floating xfce4-panel)
 # The dock is a second xfce4-panel ("panel-2"), not plank: plank 0.11 always
 # draws its background flush against the screen edge (Top/BottomPadding only
-# pad icons inside it, in tenths of IconSize), so it cannot float. A panel with
-# snap position 0 is placed by its centre point, so it can float DOCK_GAP px
-# above the bottom edge; realhax-session-init re-centres it on every login.
-# Its window is fully transparent; the rounded box is drawn by the launchers'
-# buttons, one slice each (#launcher-<id> is per-plugin, so the top panel is
-# untouched) via ~/.config/gtk-3.0/realhax-dock.css. The terminal keeps the
-# mockup's red "active" box. Launchers have no running-window state, so there
-# are no duplicate/transient items.
-DOCK_PANEL=2; DOCK_SIZE=76; DOCK_ICON=44; DOCK_GAP=20; DOCK_FIRST_ID=101
-dock_pos() { # p=0;x=<centre>;y=<centre> for the primary (else first) monitor
-  xrandr --listmonitors 2>/dev/null | awk -v gap=$DOCK_GAP -v sz=$DOCK_SIZE '
-    NR > 1 && (!f || $2 ~ /\*/) { split($3, a, /[\/x+]/); x = a[5] + int(a[1] / 2)
-      y = a[6] + a[3] - gap - int(sz / 2); f = 1; if ($2 ~ /\*/) exit }
-    END { if (f) printf "p=0;x=%d;y=%d\n", x, y }'
-}
+# pad icons inside it, in tenths of IconSize), so it cannot float.
+# The panel is snapped to bottom-centre (p=10), so xfce4-panel itself keeps it
+# centred when the resolution changes (VM/remote-desktop window resize, monitor
+# hotplug); absolute x/y coordinates would strand it off-screen. The float gap
+# comes from CSS: the panel is DOCK_GAP px taller than the box and the buttons
+# have that much margin-bottom. Its window is fully transparent; the rounded box
+# is drawn by the launchers' buttons, one slice each (#launcher-<id> is
+# per-plugin, so the top panel is untouched) via ~/.config/gtk-3.0/realhax-dock.css.
+# It hides intelligently: shown while no window overlaps it, and when one does
+# (e.g. a maximised window) it slides away and comes back when the pointer hits
+# the bottom edge, so it never covers the bottom of your windows. Running and
+# minimised windows are in the top panel's window list (section 7).
+DOCK_PANEL=2; DOCK_SIZE=76; DOCK_ICON=44; DOCK_GAP=16; DOCK_FIRST_ID=101
 
 # dock-only icons (RealHax icon theme from section 5)
 DOCK_TERM_SVG='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M14,20 L28,32 L14,44" fill="none" stroke="#f2f3f5" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M33,46 H51" stroke="#f2f3f5" stroke-width="5" stroke-linecap="round"/></svg>'
@@ -682,14 +754,15 @@ if [[ -f $PX ]] && (( ${#dock_ids[@]} )) && ! grep -q "\"panel-$DOCK_PANEL\"" "$
   # so the id goes first in /panels and the panel-N block before the first child.
   {
     echo "    <property name=\"panel-$DOCK_PANEL\" type=\"empty\">"
-    echo "      <property name=\"position\" type=\"string\" value=\"$(dock_pos | grep . || echo 'p=0;x=960;y=1022')\"/>"
+    echo "      <property name=\"position\" type=\"string\" value=\"p=10;x=0;y=0\"/>"
     echo "      <property name=\"position-locked\" type=\"bool\" value=\"true\"/>"
     echo "      <property name=\"mode\" type=\"uint\" value=\"0\"/>"
-    echo "      <property name=\"size\" type=\"uint\" value=\"$DOCK_SIZE\"/>"
+    echo "      <property name=\"size\" type=\"uint\" value=\"$((DOCK_SIZE + DOCK_GAP))\"/>"
+    echo "      <property name=\"autohide-behavior\" type=\"uint\" value=\"1\"/>"
     echo "      <property name=\"icon-size\" type=\"uint\" value=\"$DOCK_ICON\"/>"
     echo "      <property name=\"length\" type=\"uint\" value=\"1\"/>"
     echo "      <property name=\"length-adjust\" type=\"bool\" value=\"true\"/>"
-    echo "      <property name=\"disable-struts\" type=\"bool\" value=\"true\"/>"
+    echo "      <property name=\"enable-struts\" type=\"bool\" value=\"false\"/>"
     echo "      <property name=\"background-style\" type=\"uint\" value=\"1\"/>"
     echo "      <property name=\"background-rgba\" type=\"array\">"
     echo "        <value type=\"double\" value=\"0\"/><value type=\"double\" value=\"0\"/>"
@@ -716,7 +789,7 @@ dock_first=0; dock_last=0
 put "$C/gtk-3.0/realhax-dock.css" <<EOF
 /* realhax dock (xfce4-panel panel-$DOCK_PANEL, launchers $dock_first..$dock_last) */
 $(dock_sel " button") {
-  margin: 0; padding: 0 4px; min-width: 0; min-height: 0;
+  margin: 0 0 ${DOCK_GAP}px 0; padding: 0 4px; min-width: 0; min-height: 0;
   background: rgba(13, 14, 18, 0.86); box-shadow: none; outline: none; transition: none;
   border: solid rgba(255, 255, 255, 0.10); border-width: 1px 0; border-radius: 0;
 }
@@ -999,26 +1072,33 @@ EOF
 rm -f "$C/conky/realhax-labinfo.conf" "$C/autostart/realhax-conky1.desktop" "$C/autostart/realhax-conky2.desktop"
 
 # --------------------------------------------------------------------------- 11. session init + autostart (XFCE only)
-put "$HOME/.local/bin/realhax-session-init" <<EOF
-#!/bin/sh
-# realhax: runs at every XFCE login. Points every monitor/workspace at the
-# wallpaper (monitor names differ per machine) and re-centres the floating dock.
-WP="$WALL"
-xset_() { xfconf-query -c xfce4-desktop -p "\$1" -s "\$3" 2>/dev/null || xfconf-query -c xfce4-desktop -p "\$1" -n -t "\$2" -s "\$3"; }
-for m in \$(xrandr --listmonitors 2>/dev/null | awk 'NR>1{print \$NF}'); do
-  for ws in 0 1 2 3; do
-    b=/backdrop/screen0/monitor\$m/workspace\$ws
-    xset_ \$b/last-image string "\$WP"
-    xset_ \$b/image-style int 5
-    xset_ \$b/color-style int 0
-  done
+put "$HOME/.local/bin/realhax-session-init" <<'EOF'
+#!/usr/bin/env bash
+# realhax: runs at every XFCE login. Fits the wallpaper to each monitor, then
+# keeps watching: when the screen size changes (VM or remote-desktop window
+# resized, monitor plugged in, display settings) it re-renders the wallpaper for
+# the new size and moves the conky cards back to the corner. The panels and the
+# dock are snapped to screen edges, so xfce4-panel re-anchors them by itself.
+L="$HOME/.local/bin/realhax-layout"
+pkill -u "$(id -u)" -f '^xprop -root -spy _NET_DESKTOP_GEOMETRY' 2>/dev/null   # one watcher per session
+"$L"
+# Remote desktops (ThinLinc, TigerVNC): their macOS clients send Option as AltGr
+# (ISO_Level3_Shift, Mod5), so Option+Tab never reaches xfwm4's Alt+Tab. On a US
+# layout AltGr types nothing extra, so there it is made a second Alt. (Binding
+# <Mod5>Tab in xfwm4 instead is no good: it breaks xfwm4's Alt+Tab grab.)
+if xdpyinfo 2>/dev/null | grep -qiE '^vendor string:.*(thinlinc|tigervnc|vnc)' &&
+   [[ $(setxkbmap -query 2>/dev/null | awk '$1 == "layout:" { split($2, l, ","); print l[1] }') == us ]]; then
+  xmodmap -e 'remove mod5 = ISO_Level3_Shift' -e 'add mod1 = ISO_Level3_Shift' 2>/dev/null
+fi
+command -v xprop >/dev/null || exit 0
+geom() { xprop -root _NET_DESKTOP_GEOMETRY 2>/dev/null; }
+last=$(geom)
+xprop -root -spy _NET_DESKTOP_GEOMETRY 2>/dev/null | while read -r _; do
+  while read -r -t 1.5 _; do :; done   # let a drag-resize settle
+  now=$(geom)
+  [[ -n $now && $now != "$last" ]] || continue
+  last=$now; "$L" --conky
 done
-for p in \$(xfconf-query -c xfce4-desktop -l | grep '/last-image\$'); do xfconf-query -c xfce4-desktop -p "\$p" -s "\$WP"; done
-# dock (panel-$DOCK_PANEL): float it centred, $DOCK_GAP px above the primary monitor's bottom edge
-DOCK_GAP=$DOCK_GAP; DOCK_SIZE=$DOCK_SIZE
-$(declare -f dock_pos)
-pos=\$(dock_pos)
-[ -n "\$pos" ] && xfconf-query -c xfce4-panel -p /panels/panel-$DOCK_PANEL/position -s "\$pos" 2>/dev/null
 EOF
 chmod +x "$HOME/.local/bin/realhax-session-init"
 
@@ -1342,6 +1422,93 @@ ff_cfg=${ff_cfg//__FF_LOGO__/"$C/fastfetch/realhax-logo.ans"}
 ff_cfg=${ff_cfg//__KC__/"38;2;235;238;242"}
 printf '%s\n' "$ff_cfg" | put "$C/fastfetch/config.jsonc"
 
+# --------------------------------------------------------------------------- 14b. Firefox
+# Firefox becomes the default browser, uses its dark theme (and asks websites for
+# their dark version), and opens on $REALHAX_HOME_URL (default https://app.realhax.io).
+#  - system policy /etc/firefox/policies/policies.json (read by the deb and snap
+#    builds; needs sudo, so skipped with --skip-packages): applies to profiles
+#    Firefox creates later, and stops the default-browser nag / first-run pages.
+#    Prefs are set with Status "default", so users can still change them.
+#  - a delimited realhax block in user.js of every existing profile (deb, snap,
+#    flatpak): Firefox re-applies it at each start. Other user.js lines are kept.
+HOME_URL=${REALHAX_HOME_URL:-https://app.realhax.io}
+HOME_URL=${HOME_URL//[$'\r\n"\\']/}
+FX_DESKTOP=$(find_desktop firefox.desktop firefox_firefox.desktop firefox-esr.desktop org.mozilla.firefox.desktop) || true
+if (( ! NO_FIREFOX )) && [[ -n $FX_DESKTOP ]]; then
+  log "Configuring Firefox (default browser, dark, home page $HOME_URL)"
+  FX_ID=$(basename "$FX_DESKTOP")
+  # default browser: freedesktop mime associations + XFCE's preferred WebBrowser
+  M="$C/mimeapps.list"
+  if [[ -f $M ]]; then cp "$M" "$TMP/mimeapps"; put "$M" < "$TMP/mimeapps"; else : | put "$M"; fi
+  if command -v xdg-mime >/dev/null; then
+    xdg-mime default "$FX_ID" x-scheme-handler/http x-scheme-handler/https text/html application/xhtml+xml 2>/dev/null || true
+  fi
+  # XFCE helper: its bundled firefox helper if there is one, else ours
+  if [[ -f /usr/share/xfce4/helpers/firefox.desktop ]]; then FX_HELPER=firefox
+  else
+    FX_HELPER=realhax-firefox
+    put "$D/xfce4/helpers/realhax-firefox.desktop" <<EOF
+[Desktop Entry]
+NoDisplay=true
+Version=1.0
+Type=X-XFCE-Helper
+X-XFCE-Category=WebBrowser
+X-XFCE-Commands=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "$FX_DESKTOP" | head -1)
+X-XFCE-CommandsWithParameter=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' "$FX_DESKTOP" | head -1) "%s"
+Icon=firefox
+Name=Firefox (realhax)
+EOF
+  fi
+  grep -q '^WebBrowser=' "$C/xfce4/helpers.rc" 2>/dev/null \
+    && sed -i "s/^WebBrowser=.*/WebBrowser=$FX_HELPER/" "$C/xfce4/helpers.rc" \
+    || echo "WebBrowser=$FX_HELPER" >> "$C/xfce4/helpers.rc"
+
+  FX_PREFS=(
+    'browser.startup.homepage' "\"$HOME_URL\""
+    'browser.startup.page' 1                                   # start with the home page
+    'extensions.activeThemeID' '"firefox-compact-dark@mozilla.org"'
+    'layout.css.prefers-color-scheme.content-override' 0       # websites: dark
+    'browser.theme.content-theme' 0
+    'browser.theme.toolbar-theme' 0
+    'browser.shell.checkDefaultBrowser' false
+    'browser.aboutwelcome.enabled' false
+    'browser.startup.homepage_override.mstone' '"ignore"'     # no what's-new tab instead of the home page
+    'startup.homepage_welcome_url' '""'
+    'startup.homepage_welcome_url.additional' '""'
+  )
+  # user.js of existing profiles
+  for pdir in "$HOME/.mozilla/firefox" "$HOME/snap/firefox/common/.mozilla/firefox" \
+              "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"; do
+    [[ -f $pdir/profiles.ini ]] || continue
+    while IFS= read -r rel; do
+      [[ $rel == /* ]] && prof=$rel || prof="$pdir/$rel"
+      [[ -d $prof ]] || continue
+      { [[ -f $prof/user.js ]] && sed '/^\/\/ >>> realhax >>>$/,/^\/\/ <<< realhax <<<$/d' "$prof/user.js"
+        echo '// >>> realhax >>>'
+        for ((i = 0; i < ${#FX_PREFS[@]}; i += 2)); do printf 'user_pref("%s", %s);\n' "${FX_PREFS[i]}" "${FX_PREFS[i+1]}"; done
+        echo '// <<< realhax <<<'; } > "$TMP/user.js"
+      put "$prof/user.js" < "$TMP/user.js"
+    done < <(sed -n 's/^Path=//p' "$pdir/profiles.ini")
+  done
+  # system policy, for profiles that don't exist yet
+  if (( ! SKIP_PKGS )); then
+    POL=/etc/firefox/policies/policies.json
+    if [[ -f $POL ]] && ! grep -q '"realhax"' "$POL"; then
+      warn "$POL exists and isn't ours; left as is (existing profiles are configured via user.js)"
+    else
+      { printf '{\n  "realhax": "managed by realhax-desktop install.sh",\n  "policies": {\n'
+        printf '    "DontCheckDefaultBrowser": true,\n    "OverrideFirstRunPage": "",\n    "OverridePostUpdatePage": "",\n'
+        printf '    "Homepage": { "URL": "%s", "StartPage": "homepage" },\n    "Preferences": {\n' "$HOME_URL"
+        sep=""
+        for ((i = 4; i < 12; i += 2)); do
+          printf '%s      "%s": { "Value": %s, "Status": "default" }' "$sep" "${FX_PREFS[i]}" "${FX_PREFS[i+1]}"; sep=$',\n'
+        done
+        printf '\n    }\n  }\n}\n'; } > "$TMP/policies.json"
+      put "$POL" < "$TMP/policies.json"
+    fi
+  fi
+fi
+
 # --------------------------------------------------------------------------- 15. default session
 if (( ! KEEP_SESSION && ! SKIP_PKGS )); then
   AS="/var/lib/AccountsService/users/$USER"
@@ -1358,18 +1525,38 @@ if (( ! KEEP_SESSION && ! SKIP_PKGS )); then
 fi
 
 # --------------------------------------------------------------------------- 16. live reload (only inside XFCE)
-if [[ "${XDG_CURRENT_DESKTOP:-}" == *XFCE* ]]; then
+# Run from a shell that can't reach the desktop (ssh, or a tmux pane started
+# outside it), the reload used to start xfsettingsd/xfwm4 with no display, and
+# xfsettingsd died with a crash-report dialog. So take DISPLAY, XAUTHORITY and
+# the session bus from this user's running xfce4-session, and only reload when
+# the X display actually answers.
+x_ok() { [[ -n ${DISPLAY:-} ]] && xrandr --current >/dev/null 2>&1; }
+if ! x_ok || [[ ${XDG_CURRENT_DESKTOP:-} != *XFCE* ]]; then
+  if sp=$(pgrep -u "$USER" -x xfce4-session | head -1) && [[ -r /proc/$sp/environ ]]; then
+    while IFS= read -r -d '' kv; do
+      case $kv in DISPLAY=*|XAUTHORITY=*|DBUS_SESSION_BUS_ADDRESS=*|XDG_CURRENT_DESKTOP=*|XDG_RUNTIME_DIR=*) export "${kv?}" ;; esac
+    done < "/proc/$sp/environ"
+  fi
+fi
+if [[ "${XDG_CURRENT_DESKTOP:-}" == *XFCE* ]] && x_ok; then
   log "Reloading XFCE components"
   (xfsettingsd --replace >/dev/null 2>&1 &)
   (xfwm4 --replace >/dev/null 2>&1 &)
   xfce4-panel -r >/dev/null 2>&1 || true
-  "$HOME/.local/bin/realhax-session-init" >/dev/null 2>&1 || true
-  xfdesktop --reload >/dev/null 2>&1 || true
   pkill -u "$USER" -x plank 2>/dev/null || true   # old dock from v1; the dock is panel-2 now
-  pkill -u "$USER" -x conky 2>/dev/null || true
-  conky -q -d -c "$C/conky/realhax-system.conf" >/dev/null 2>&1 || true
+  # SIGKILL: conky 1.19 aborts (and dumps core -> crash-report dialog) on a normal exit
+  pkill -KILL -u "$USER" -x conky 2>/dev/null || true
+  # wallpaper + resize watcher, detached (it runs for the rest of the session)
+  (setsid "$HOME/.local/bin/realhax-session-init" </dev/null >/dev/null 2>&1 &)
+  sleep 2; xfdesktop --reload >/dev/null 2>&1 || true
+  # started once xfwm4 has settled, without -d (the forking parent's exit aborts too)
+  (setsid conky -q -c "$C/conky/realhax-system.conf" </dev/null >/dev/null 2>&1 &)
   log "realhax desktop $RH_VERSION applied."
 else
-  log "realhax desktop $RH_VERSION installed. Log out and choose the 'Xfce Session' at the login screen."
+  if pgrep -u "$USER" -x xfce4-session >/dev/null; then
+    log "realhax desktop $RH_VERSION installed. Couldn't reach your XFCE desktop from this shell: log out and back in to apply it."
+  else
+    log "realhax desktop $RH_VERSION installed. Log out and choose the 'Xfce Session' at the login screen."
+  fi
 fi
 log "Originals backed up in $BACKUP — undo with: bash install.sh --restore"
